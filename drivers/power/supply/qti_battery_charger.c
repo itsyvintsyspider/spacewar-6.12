@@ -142,7 +142,12 @@ enum usb_property_id {
 	USB_TYPEC_COMPLIANT,
 	USB_SCOPE,
 	USB_CONNECTOR_TYPE,
-	F_ACTIVE,
+	/* Nothing's firmware numbers these 15-19; USB_NUM_PORTS is not served */
+	USB_CHARGE_PUMP_ENABLE,
+	USB_CC_ORIENTATION,
+	USB_CHARGE_ENABLE,
+	USB_SLOWCHARGE_ENABLE,
+	USB_CHARGE_POWER,
 	USB_NUM_PORTS,
 	USB_PROP_MAX,
 };
@@ -302,6 +307,8 @@ struct battery_charger_config {
 
 struct battery_chg_dev {
 	struct device			*dev;
+	struct wakeup_source		*chg_wake;
+	struct delayed_work		nt_update_status_work;
 	struct class			battery_class;
 	struct pmic_glink_client	*client;
 	struct typec_role_class		*typec_class;
@@ -2316,6 +2323,100 @@ static ssize_t charge_control_en_show(const struct class *c,
 }
 static CLASS_ATTR_RW(charge_control_en);
 
+#define NT_LOW_BAT_THR		(3400 * 1000)
+#define NT_PLUGIN_VOLTAGE	(2500 * 1000)
+#define NT_STATUS_POLL_SECS	10
+
+/* Keep the system awake while an input is present and report SoC/low-battery changes */
+static void nt_update_status_function_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work,
+				struct battery_chg_dev, nt_update_status_work.work);
+	static int pre_capacity, input_present_pre;
+	int capacity, vbat, vusbin = 0, vwls = 0, input_present;
+	struct psy_state *pst;
+
+	pst = &bcdev->psy_list[PSY_TYPE_USB];
+	if (pst->psy && !read_property_id(bcdev, pst, USB_VOLT_NOW))
+		vusbin = pst->prop[USB_VOLT_NOW];
+
+	pst = &bcdev->psy_list[PSY_TYPE_WLS];
+	if (pst->psy && !read_property_id(bcdev, pst, WLS_VOLT_NOW))
+		vwls = pst->prop[WLS_VOLT_NOW];
+
+	input_present = vwls > NT_PLUGIN_VOLTAGE || vusbin > NT_PLUGIN_VOLTAGE;
+	if (input_present != input_present_pre) {
+		input_present_pre = input_present;
+		if (input_present)
+			__pm_stay_awake(bcdev->chg_wake);
+		else
+			__pm_relax(bcdev->chg_wake);
+	}
+
+	pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	if (pst->psy && !read_property_id(bcdev, pst, BATT_VOLT_NOW) &&
+	    !read_property_id(bcdev, pst, BATT_CAPACITY)) {
+		vbat = pst->prop[BATT_VOLT_NOW];
+		capacity = DIV_ROUND_CLOSEST(pst->prop[BATT_CAPACITY], 100);
+		if (pre_capacity != capacity || vbat < NT_LOW_BAT_THR) {
+			power_supply_changed(pst->psy);
+			pm_wakeup_dev_event(bcdev->dev, 50, true);
+		}
+		pre_capacity = capacity;
+	}
+
+	queue_delayed_work(system_wq, &bcdev->nt_update_status_work,
+			   round_jiffies(NT_STATUS_POLL_SECS * HZ));
+}
+
+#define NT_USB_SHOW(_name, _prop)						\
+static ssize_t _name##_show(const struct class *c,				\
+			const struct class_attribute *attr, char *buf)		\
+{										\
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,	\
+						battery_class);			\
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];			\
+	int rc = read_property_id(bcdev, pst, _prop);				\
+										\
+	if (rc < 0)								\
+		return rc;							\
+	return scnprintf(buf, PAGE_SIZE, "%d\n", pst->prop[_prop]);		\
+}
+
+#define NT_USB_STORE(_name, _prop, _base)					\
+static ssize_t _name##_store(const struct class *c,				\
+			const struct class_attribute *attr,			\
+			const char *buf, size_t count)				\
+{										\
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,	\
+						battery_class);			\
+	u32 val;								\
+	int rc;									\
+										\
+	if (kstrtou32(buf, _base, &val))					\
+		return -EINVAL;							\
+	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_USB], _prop, val); \
+	return rc < 0 ? rc : count;						\
+}
+
+NT_USB_SHOW(charge_pump_enable, USB_CHARGE_PUMP_ENABLE)
+static CLASS_ATTR_RO(charge_pump_enable);
+
+NT_USB_SHOW(typec_cc_orientation, USB_CC_ORIENTATION)
+static CLASS_ATTR_RO(typec_cc_orientation);
+
+NT_USB_SHOW(charge_power, USB_CHARGE_POWER)
+static CLASS_ATTR_RO(charge_power);
+
+NT_USB_SHOW(usb_charger_en, USB_CHARGE_ENABLE)
+NT_USB_STORE(usb_charger_en, USB_CHARGE_ENABLE, 0)
+static CLASS_ATTR_RW(usb_charger_en);
+
+/* Nothing's battery health control writes this as hex */
+NT_USB_SHOW(slowcharge_en, USB_SLOWCHARGE_ENABLE)
+NT_USB_STORE(slowcharge_en, USB_SLOWCHARGE_ENABLE, 16)
+static CLASS_ATTR_RW(slowcharge_en);
+
 QTI_CHARGER_RO_SHOW(usb_typec_compliant, PSY_TYPE_USB, USB_TYPEC_COMPLIANT);
 
 QTI_CHARGER_RO_SHOW(usb_num_ports, PSY_TYPE_USB, USB_NUM_PORTS);
@@ -2576,6 +2677,11 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_usb_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
@@ -2601,6 +2707,11 @@ static struct attribute *battery_class_pmw6100_attrs[] = {
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
 	&class_attr_battery_chg_notify.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class_pmw6100);
@@ -2630,6 +2741,11 @@ static struct attribute *battery_class_usb_2_attrs[] = {
 	&class_attr_usb_2_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class_usb_2);
@@ -2649,6 +2765,11 @@ static struct attribute *battery_class_no_wls_attrs[] = {
 	&class_attr_usb_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class_no_wls);
@@ -2671,6 +2792,11 @@ static struct attribute *battery_class_no_wls_usb_2_attrs[] = {
 	&class_attr_usb_2_typec_compliant.attr,
 	&class_attr_charge_control_en.attr,
 	&class_attr_battery_parallel_cell_count.attr,
+	&class_attr_usb_charger_en.attr,
+	&class_attr_charge_power.attr,
+	&class_attr_slowcharge_en.attr,
+	&class_attr_charge_pump_enable.attr,
+	&class_attr_typec_cc_orientation.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class_no_wls_usb_2);
@@ -3209,6 +3335,11 @@ static int battery_chg_probe(struct platform_device *pdev)
 		}
 	}
 
+	bcdev->chg_wake = wakeup_source_register(bcdev->dev, "chg_wakelock");
+	INIT_DELAYED_WORK(&bcdev->nt_update_status_work, nt_update_status_function_work);
+	queue_delayed_work(system_wq, &bcdev->nt_update_status_work,
+			   round_jiffies(NT_STATUS_POLL_SECS * HZ));
+
 	schedule_work(&bcdev->usb_type_work);
 
 	rc = get_charge_control_en(bcdev);
@@ -3251,6 +3382,8 @@ static void battery_chg_remove(struct platform_device *pdev)
 	class_unregister(&bcdev->battery_class);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_delayed_work_sync(&bcdev->nt_update_status_work);
+	wakeup_source_unregister(bcdev->chg_wake);
 	cancel_work_sync(&bcdev->battery_check_work);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	pmic_glink_unregister_client(bcdev->client);
