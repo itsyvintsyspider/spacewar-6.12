@@ -32,6 +32,8 @@
 #include <linux/workqueue.h>
 #include <linux/qpnp/qpnp-pbs.h>
 #include <linux/remoteproc/qcom_rproc.h>
+#include <linux/miscdevice.h>
+#include <linux/mman.h>
 #include <linux/soc/qcom/battery_charger.h>
 #include <linux/soc/qcom/qcom_hv_haptics.h>
 
@@ -838,6 +840,47 @@ struct fifo_hw_info {
 	u8	fifo_empty_threshold_mask;
 };
 
+/* AAC RichTap: the vendor vibrator HAL streams FIFO data through /dev/aw8697_haptic */
+#define RICHTAP_NAME			"aw8697_haptic"
+#define RICHTAP_IOCTL_GROUP		0x52
+#define RICHTAP_GET_HWINFO		_IO(RICHTAP_IOCTL_GROUP, 0x03)
+#define RICHTAP_SETTING_GAIN		_IO(RICHTAP_IOCTL_GROUP, 0x05)
+#define RICHTAP_OFF_MODE		_IO(RICHTAP_IOCTL_GROUP, 0x06)
+#define RICHTAP_RTP_MODE		_IO(RICHTAP_IOCTL_GROUP, 0x09)
+#define RICHTAP_STREAM_MODE		_IO(RICHTAP_IOCTL_GROUP, 0x0A)
+#define RICHTAP_GET_F0			_IO(RICHTAP_IOCTL_GROUP, 0x11)
+#define RICHTAP_STOP_MODE		_IO(RICHTAP_IOCTL_GROUP, 0x12)
+#define RICHTAP_F0_UPDATE		_IO(RICHTAP_IOCTL_GROUP, 0x13)
+
+#define RICHTAP_MMAP_BUF_SIZE		1000
+#define RICHTAP_MMAP_PAGE_ORDER		2
+#define RICHTAP_MMAP_BUF_SUM		16
+#define RICHTAP_FIFO_THRESH		480
+#define RICHTAP_PLAY_RATE_HZ		24000
+
+enum {
+	RICHTAP_AW_8697 = 0x05,
+};
+
+enum {
+	MMAP_BUF_DATA_VALID = 0x55,
+	MMAP_BUF_DATA_FINISHED = 0xAA,
+	MMAP_BUF_DATA_INVALID = 0xFF,
+};
+
+/* Layout shared with the HAL; the pointers are ABI padding, never used here */
+#pragma pack(4)
+struct mmap_buf_format {
+	uint8_t status;
+	uint8_t bit;
+	int16_t length;
+	uint32_t reserve;
+	struct mmap_buf_format *kernel_next;
+	struct mmap_buf_format *user_next;
+	uint8_t data[RICHTAP_MMAP_BUF_SIZE];
+};
+#pragma pack()
+
 struct haptics_chip {
 	struct device			*dev;
 	struct regmap			*regmap;
@@ -892,6 +935,17 @@ struct haptics_chip {
 	bool				swr_play;
 	ktime_t				pattern_start_time;
 	void				*lpass_ssr_handle;
+	/* AAC RichTap stream */
+	u8				*rtp_ptr;
+	struct mmap_buf_format		*start_buf;
+	struct mmap_buf_format		*current_buf;
+	struct work_struct		richtap_stream_work;
+	struct work_struct		richtap_erase_work;
+	struct mutex			richtap_lock;
+	int				pos;
+	atomic_t			richtap_mode;
+	u32				richtap_vmax_mv;
+	u32				direct_vmax_mv;
 };
 
 struct haptics_reg_info {
@@ -2813,7 +2867,8 @@ static int haptics_autores_config(struct haptics_chip *chip, bool autores_en)
 static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 {
 	struct haptics_play_info *play = &chip->play;
-	u32 hdrm_mv, vmax_clamp_mv, vmax_mv = chip->config.vmax_mv;
+	u32 hdrm_mv, vmax_clamp_mv;
+	u32 vmax_mv = chip->direct_vmax_mv ? chip->direct_vmax_mv : chip->config.vmax_mv;
 	int rc = 0;
 
 	mutex_lock(&chip->play.lock);
@@ -4501,12 +4556,14 @@ static int haptics_hw_init(struct haptics_chip *chip)
 	return haptics_init_fifo_memory(chip);
 }
 
+static void richtap_refill_fifo(struct haptics_chip *chip);
+
 static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 {
 	struct haptics_chip *chip = data;
 	struct fifo_cfg *fifo;
 	struct fifo_play_status *status;
-	u32 samples_left;
+	u32 samples_left, fill;
 	u8 *samples, val;
 	int rc, num;
 
@@ -4515,8 +4572,12 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 	if (rc < 0)
 		return IRQ_HANDLED;
 
-	if (!(val & FIFO_EMPTY_BIT))
+	if (!(val & FIFO_EMPTY_BIT)) {
+		if (atomic_read(&chip->richtap_mode) &&
+		    !haptics_get_fifo_fill_status(chip, &fill) && fill < 24)
+			schedule_work(&chip->richtap_erase_work);
 		return IRQ_HANDLED;
+	}
 
 	mutex_lock(&chip->play.lock);
 	status = &chip->play.fifo_status;
@@ -4534,6 +4595,8 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 			goto unlock;
 		}
 
+		atomic_set(&chip->richtap_mode, false);
+
 		rc = haptics_stop_fifo_play(chip);
 		if (rc < 0)
 			goto unlock;
@@ -4542,6 +4605,11 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 	} else {
 		if (atomic_read(&status->cancelled) == 1) {
 			dev_dbg(chip->dev, "FIFO programming got cancelled\n");
+			goto unlock;
+		}
+
+		if (atomic_read(&chip->richtap_mode)) {
+			richtap_refill_fifo(chip);
 			goto unlock;
 		}
 
@@ -6722,6 +6790,111 @@ static ssize_t swr_play_store(const struct class *c,
 }
 static CLASS_ATTR_RW(swr_play);
 
+/* Live tuning: write mV; 0 on richtap_vmax_mv means the DT vmax */
+static ssize_t tune_custom_vmax_mv_show(const struct class *c,
+		const struct class_attribute *attr, char *buf)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", chip->custom_effect->vmax_mv);
+}
+
+static ssize_t tune_custom_vmax_mv_store(const struct class *c,
+		const struct class_attribute *attr, const char *buf, size_t count)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+	u32 mv;
+
+	if (kstrtou32(buf, 0, &mv) || mv > chip->max_vmax_mv)
+		return -EINVAL;
+
+	mutex_lock(&chip->play.lock);
+	chip->custom_effect->vmax_mv = mv;
+	mutex_unlock(&chip->play.lock);
+	return count;
+}
+static CLASS_ATTR_RW(tune_custom_vmax_mv);
+
+static ssize_t tune_richtap_vmax_mv_show(const struct class *c,
+		const struct class_attribute *attr, char *buf)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", chip->richtap_vmax_mv);
+}
+
+static ssize_t tune_richtap_vmax_mv_store(const struct class *c,
+		const struct class_attribute *attr, const char *buf, size_t count)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+	u32 mv;
+
+	if (kstrtou32(buf, 0, &mv) || mv > chip->max_vmax_mv)
+		return -EINVAL;
+
+	chip->richtap_vmax_mv = mv;
+	return count;
+}
+static CLASS_ATTR_RW(tune_richtap_vmax_mv);
+
+/* Plain on()/setAmplitude buzzes (notifications); 0 = DT vmax */
+static ssize_t tune_direct_vmax_mv_show(const struct class *c,
+		const struct class_attribute *attr, char *buf)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", chip->direct_vmax_mv);
+}
+
+static ssize_t tune_direct_vmax_mv_store(const struct class *c,
+		const struct class_attribute *attr, const char *buf, size_t count)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+	u32 mv;
+
+	if (kstrtou32(buf, 0, &mv) || mv > chip->max_vmax_mv)
+		return -EINVAL;
+
+	chip->direct_vmax_mv = mv;
+	return count;
+}
+static CLASS_ATTR_RW(tune_direct_vmax_mv);
+
+/* "<effect id> <mV>" sets one predefined effect; reads list them all */
+static ssize_t tune_effect_vmax_mv_show(const struct class *c,
+		const struct class_attribute *attr, char *buf)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+	ssize_t n = 0;
+	u32 i;
+
+	for (i = 0; i < chip->effects_count; i++)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%u %u\n",
+				chip->effects[i].id, chip->effects[i].vmax_mv);
+	return n;
+}
+
+static ssize_t tune_effect_vmax_mv_store(const struct class *c,
+		const struct class_attribute *attr, const char *buf, size_t count)
+{
+	struct haptics_chip *chip = container_of(c, struct haptics_chip, hap_class);
+	u32 id, mv, i;
+
+	if (sscanf(buf, "%u %u", &id, &mv) != 2 || mv > chip->max_vmax_mv)
+		return -EINVAL;
+
+	for (i = 0; i < chip->effects_count; i++) {
+		if (chip->effects[i].id != id)
+			continue;
+		mutex_lock(&chip->play.lock);
+		chip->effects[i].vmax_mv = mv;
+		mutex_unlock(&chip->play.lock);
+		return count;
+	}
+	return -ENOENT;
+}
+static CLASS_ATTR_RW(tune_effect_vmax_mv);
+
 static struct attribute *hap_class_attrs[] = {
 	&class_attr_lra_calibration.attr,
 	&class_attr_lra_frequency_hz.attr,
@@ -6730,6 +6903,10 @@ static struct attribute *hap_class_attrs[] = {
 	&class_attr_primitive_duration.attr,
 	&class_attr_visense_enabled.attr,
 	&class_attr_swr_play.attr,
+	&class_attr_tune_custom_vmax_mv.attr,
+	&class_attr_tune_richtap_vmax_mv.attr,
+	&class_attr_tune_direct_vmax_mv.attr,
+	&class_attr_tune_effect_vmax_mv.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(hap_class);
@@ -6786,6 +6963,7 @@ static int haptics_boost_notifier(struct notifier_block *nb, unsigned long event
 }
 
 #include "qcom-hv-haptics-debugfs.h"
+#include "qcom-hv-haptics-richtap.h"
 
 static int haptics_lpass_ssr_notifier(struct notifier_block *nb, unsigned long event, void *data)
 {
@@ -6999,6 +7177,12 @@ static int haptics_probe(struct platform_device *pdev)
 
 	haptics_runtime_autosuspend(chip);
 	phapchip = chip;
+
+	/* Optional: plain effects keep working without the RichTap node */
+	rc = richtap_init(chip);
+	if (rc < 0)
+		dev_err(chip->dev, "RichTap init failed, rc=%d\n", rc);
+
 	return 0;
 remove_v_gain_error:
 	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
@@ -7021,6 +7205,7 @@ static void haptics_remove(struct platform_device *pdev)
 		qcom_unregister_ssr_notifier(chip->lpass_ssr_handle, &chip->lpass_ssr_nb);
 
 	unregister_hboost_event_notifier(&chip->hboost_nb);
+	richtap_exit(chip);
 	class_unregister(&chip->hap_class);
 	haptics_remove_debugfs(chip);
 	input_unregister_device(chip->input_dev);

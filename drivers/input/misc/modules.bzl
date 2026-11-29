@@ -17,6 +17,7 @@ def register_modules(registry):
             # do not sort
             "drivers/input/misc/qcom-hv-haptics.c",
             "drivers/input/misc/qcom-hv-haptics-debugfs.h",
+            "drivers/input/misc/qcom-hv-haptics-richtap.h",
         ],
         deps = [
             # do not sort
