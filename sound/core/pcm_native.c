@@ -211,6 +211,17 @@ void snd_pcm_stream_unlock_irqrestore(struct snd_pcm_substream *substream,
 }
 EXPORT_SYMBOL_GPL(snd_pcm_stream_unlock_irqrestore);
 
+/* Qualcomm LSM (sound trigger) ioctls: 'U' magic, handled by the platform driver */
+static int snd_user_ioctl(struct snd_pcm_substream *substream,
+			  unsigned int cmd, void __user *arg)
+{
+	if (PCM_RUNTIME_CHECK(substream))
+		return -ENXIO;
+	if (!substream->ops->ioctl)
+		return -ENOTTY;
+	return substream->ops->ioctl(substream, cmd, arg);
+}
+
 /* Run PCM ioctl ops */
 static int snd_pcm_ops_ioctl(struct snd_pcm_substream *substream,
 			     unsigned cmd, void *arg)
@@ -3446,6 +3457,9 @@ static int snd_pcm_common_ioctl(struct file *file,
 		return snd_pcm_rewind_ioctl(substream, arg);
 	case SNDRV_PCM_IOCTL_FORWARD:
 		return snd_pcm_forward_ioctl(substream, arg);
+	default:
+		if (_IOC_TYPE(cmd) == 'U')
+			return snd_user_ioctl(substream, cmd, arg);
 	}
 	pcm_dbg(substream->pcm, "unknown ioctl = 0x%x\n", cmd);
 	return -ENOTTY;
@@ -3458,7 +3472,7 @@ static long snd_pcm_ioctl(struct file *file, unsigned int cmd,
 
 	pcm_file = file->private_data;
 
-	if (((cmd >> 8) & 0xff) != 'A')
+	if (((cmd >> 8) & 0xff) != 'A' && ((cmd >> 8) & 0xff) != 'U')
 		return -ENOTTY;
 
 	return snd_pcm_common_ioctl(file, pcm_file->substream, cmd,
