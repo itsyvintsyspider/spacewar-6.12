@@ -35,6 +35,7 @@
 #define TFA98XX_FLAG_TDM_DEVICE         (1 << 8)
 #define TFA98XX_FLAG_ADAPT_NOISE_MODE   (1 << 9)
 #define TFA98XX_FLAG_OTP_TYPE_DEVICE   	(1 << 10)
+#define TFA98XX_FLAG_CHIP_SELECTED	(1 << 11)
 
 #define TFA98XX_NUM_RATES		9
 

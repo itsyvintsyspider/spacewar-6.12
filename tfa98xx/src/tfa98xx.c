@@ -61,6 +61,9 @@ static LIST_HEAD(tfa98xx_device_list);
 static int tfa98xx_device_count = 0;
 static int tfa98xx_sync_count = 0;
 static LIST_HEAD(profile_list);        /* list of user selectable profiles */
+
+/* Amps the HAL selected via TFA_CHIP_SELECTOR; caller holds tfa98xx_mutex */
+static int tfa98xx_selected_count(void);
 static int tfa98xx_mixer_profiles = 0; /* number of user selectable profiles */
 static int tfa98xx_mixer_profile = 0;  /* current mixer profile */
 static struct snd_kcontrol_new *tfa98xx_controls;
@@ -88,12 +91,12 @@ static int no_reset = 0;
 module_param(no_reset, int, S_IRUGO);
 MODULE_PARM_DESC(no_reset, "do not use the reset line; for debugging via user\n");
 
-static int pcm_sample_format = 0; /*Be carefull:  setting pcm_sample_format to 3 means TDM settings will be dynamically adapted, please do not set the
+static int pcm_sample_format = 1; /*Be carefull:  setting pcm_sample_format to 3 means TDM settings will be dynamically adapted, please do not set the
 HW TDM Setting in the container file in case of dynamic sample format seletcion*/
 module_param(pcm_sample_format, int, S_IRUGO);
 MODULE_PARM_DESC(pcm_sample_format, "PCM sample format: 0=S16_LE, 1=S24_LE, 2=S32_LE, 3=dynamic\n");
 
-static int pcm_no_constraint = 0;
+static int pcm_no_constraint = 1;
 module_param(pcm_no_constraint, int, S_IRUGO);
 MODULE_PARM_DESC(pcm_no_constraint, "do not use constraints for PCM parameters\n");
 
@@ -1346,6 +1349,15 @@ static int tfa98xx_set_profile(struct snd_kcontrol *kcontrol,
 				cur_prof_idx, prof_idx);
 			ready = 1;
 		}
+		/* An amp the HAL left out stays off (earpiece vs bottom speaker) */
+		if (!(tfa98xx->flags & TFA98XX_FLAG_CHIP_SELECTED) &&
+		    strstr(tfa_cont_profile_name(tfa98xx, prof_idx), ".standby") == NULL) {
+			if (tfa98xx->dsp_init != TFA98XX_DSP_INIT_STOPPED) {
+				tfa_dev_stop(tfa98xx->tfa);
+				tfa98xx->dsp_init = TFA98XX_DSP_INIT_STOPPED;
+			}
+			ready = 0;
+		}
 		if (ready) {
 			/* Also re-enables the interrupts */
 			err = tfa98xx_tfa_start(tfa98xx, prof_idx, tfa98xx->vstep);
@@ -1518,6 +1530,100 @@ static int tfa98xx_get_cal_ctl(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* Nothing's stereo pair: the HAL picks which amp(s) start (0 both, 1 left, 2 right, 3 none) */
+#define CHIP_SELECTOR_LEFT	1
+#define CHIP_SELECTOR_RIGHT	2
+#define CHIP_SELECTOR_NONE	3
+#define CHIP_LEFT_ADDR		0x34
+#define CHIP_RIGHT_ADDR		0x35
+
+static int tfa98xx_info_stereo_ctl(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 3;
+	return 0;
+}
+
+static int tfa98xx_set_stereo_ctl(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa98xx *tfa98xx;
+	int selector = ucontrol->value.integer.value[0];
+
+	mutex_lock(&tfa98xx_mutex);
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+		bool sel;
+
+		switch (selector) {
+		case CHIP_SELECTOR_LEFT:
+			sel = tfa98xx->i2c->addr == CHIP_LEFT_ADDR;
+			break;
+		case CHIP_SELECTOR_RIGHT:
+			sel = tfa98xx->i2c->addr == CHIP_RIGHT_ADDR;
+			break;
+		case CHIP_SELECTOR_NONE:
+			sel = false;
+			break;
+		default:
+			sel = true;
+		}
+		if (sel) {
+			tfa98xx->flags |= TFA98XX_FLAG_CHIP_SELECTED;
+			/* selected mid-stream: start it like a stream unmute would */
+			if (tfa98xx->pstream &&
+			    tfa98xx->dsp_init != TFA98XX_DSP_INIT_DONE &&
+			    tfa98xx->dsp_init != TFA98XX_DSP_INIT_PENDING)
+				queue_delayed_work(tfa98xx->tfa98xx_wq,
+					&tfa98xx->init_work, 0);
+			continue;
+		}
+
+		/* the profile ctl may already have started it (ctl index order) */
+		tfa98xx->flags &= ~TFA98XX_FLAG_CHIP_SELECTED;
+		cancel_delayed_work(&tfa98xx->init_work);
+		mutex_lock(&tfa98xx->dsp_lock);
+		if (tfa98xx->dsp_init != TFA98XX_DSP_INIT_STOPPED) {
+			tfa_dev_stop(tfa98xx->tfa);
+			tfa98xx->dsp_init = TFA98XX_DSP_INIT_STOPPED;
+		}
+		mutex_unlock(&tfa98xx->dsp_lock);
+	}
+	tfa98xx_sync_count = 0;
+	mutex_unlock(&tfa98xx_mutex);
+
+	return 1;
+}
+
+static int tfa98xx_selected_count(void)
+{
+	struct tfa98xx *tfa98xx;
+	int n = 0;
+
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list)
+		n += !!(tfa98xx->flags & TFA98XX_FLAG_CHIP_SELECTED);
+	return n ? n : 1;
+}
+
+static int tfa98xx_get_stereo_ctl(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct tfa98xx *tfa98xx;
+	int sel = 0;
+
+	mutex_lock(&tfa98xx_mutex);
+	list_for_each_entry(tfa98xx, &tfa98xx_device_list, list)
+		sel |= !!(tfa98xx->flags & TFA98XX_FLAG_CHIP_SELECTED) <<
+			(tfa98xx->i2c->addr == CHIP_RIGHT_ADDR);
+	mutex_unlock(&tfa98xx_mutex);
+
+	/* both selected = stereo (0), left only 1, right only 2, none 3 */
+	ucontrol->value.integer.value[0] = sel == 3 ? 0 : sel == 1 ? 1 : sel == 2 ? 2 : 3;
+	return 0;
+}
+
 static int tfa98xx_create_controls(struct tfa98xx *tfa98xx)
 {
 	int prof, nprof, mix_index = 0;
@@ -1531,7 +1637,7 @@ static int tfa98xx_create_controls(struct tfa98xx *tfa98xx)
 	 *  - Stop control on TFA1 devices
 	 */
 
-	nr_controls = 2; /* Profile and stop control */
+	nr_controls = 3; /* Profile, stop and chip selector control */
 
 	if (tfa98xx->flags & TFA98XX_FLAG_CALIBRATION_CTL)
 		nr_controls += 1; /* calibration */
@@ -1641,6 +1747,13 @@ static int tfa98xx_create_controls(struct tfa98xx *tfa98xx)
 		tfa98xx_controls[mix_index].put = tfa98xx_set_cal_ctl;
 		mix_index++;
 	}
+
+	tfa98xx_controls[mix_index].name = "TFA_CHIP_SELECTOR";
+	tfa98xx_controls[mix_index].iface = SNDRV_CTL_ELEM_IFACE_MIXER;
+	tfa98xx_controls[mix_index].info = tfa98xx_info_stereo_ctl;
+	tfa98xx_controls[mix_index].get = tfa98xx_get_stereo_ctl;
+	tfa98xx_controls[mix_index].put = tfa98xx_set_stereo_ctl;
+	mix_index++;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,18,0)
 	return snd_soc_add_component_controls(tfa98xx->codec,
@@ -2307,20 +2420,25 @@ static void tfa98xx_dsp_init(struct tfa98xx *tfa98xx)
 	mutex_unlock(&tfa98xx->dsp_lock);
 
 	if (sync) {
-		/* check if all devices have started */
+		/* check if all selected devices have started */
 		bool do_sync;
-		mutex_lock(&tfa98xx_mutex);
+		int selected;
 
-		if (tfa98xx_sync_count < tfa98xx_device_count)
+		mutex_lock(&tfa98xx_mutex);
+		selected = tfa98xx_selected_count();
+
+		if (tfa98xx_sync_count < selected)
 			tfa98xx_sync_count++;
 
-		do_sync = (tfa98xx_sync_count >= tfa98xx_device_count);
+		do_sync = (tfa98xx_sync_count >= selected);
 		mutex_unlock(&tfa98xx_mutex);
 
-		/* when all devices have started then unmute */
+		/* when all selected devices have started then unmute */
 		if (do_sync) {
 			tfa98xx_sync_count = 0;
 			list_for_each_entry(tfa98xx, &tfa98xx_device_list, list) {
+				if (!(tfa98xx->flags & TFA98XX_FLAG_CHIP_SELECTED))
+					continue;
 				mutex_lock(&tfa98xx->dsp_lock);
 				tfa_dev_set_state(tfa98xx->tfa, TFA_STATE_UNMUTE, 0);
 
@@ -2616,9 +2734,10 @@ static int tfa98xx_mute(struct snd_soc_dai *dai, int mute, int stream)
 		else
 			tfa98xx->cstream = 1;
 
-		/* Start DSP */
+		/* Start DSP, only on the amp(s) the HAL selected */
 #if 1
-		if (tfa98xx->dsp_init != TFA98XX_DSP_INIT_PENDING)
+		if ((tfa98xx->flags & TFA98XX_FLAG_CHIP_SELECTED) &&
+		    tfa98xx->dsp_init != TFA98XX_DSP_INIT_PENDING)
 			queue_delayed_work(tfa98xx->tfa98xx_wq,
 				&tfa98xx->init_work, 0);
 #else
@@ -2986,6 +3105,7 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c)
 	tfa98xx->dev = &i2c->dev;
 	tfa98xx->i2c = i2c;
 	tfa98xx->dsp_init = TFA98XX_DSP_INIT_STOPPED;
+	tfa98xx->flags |= TFA98XX_FLAG_CHIP_SELECTED;
 	tfa98xx->rate = 48000; /* init to the default sample rate (48kHz) */
 	tfa98xx->tfa = NULL;
 
