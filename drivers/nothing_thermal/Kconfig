@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config NOTHING_SIMULATED_NTC
+	tristate "Nothing simulated shell NTC thermal zones"
+	help
+	  Provide three thermal zones (front, frame and back) whose
+	  temperature is written from userspace through /proc/shell-temp.

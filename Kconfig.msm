@@ -49,6 +49,9 @@ source "$(KCONFIG_EXT_PREFIX)drivers/iio/adc/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/iio/dac/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/input/fingerprint/Kconfig"
+source "$(KCONFIG_EXT_PREFIX)drivers/nothing_thermal/Kconfig"
+source "$(KCONFIG_EXT_PREFIX)drivers/nothing_stability/Kconfig"
+source "$(KCONFIG_EXT_PREFIX)drivers/nothing_performance/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)drivers/input/misc/Kconfig"
 

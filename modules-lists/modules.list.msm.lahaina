@@ -105,3 +105,11 @@ qmi_helpers.ko
 panel_event_notifier.ko
 fts_tp.ko
 goodix_fp.ko
+simulated_ntc.ko
+nothing_bootloader_log.ko
+nothing_task_info.ko
+nothing_error_report.ko
+nothing_task_meminfo.ko
+nothing_value_check.ko
+nothing_task_io.ko
+nothing_performance.ko
