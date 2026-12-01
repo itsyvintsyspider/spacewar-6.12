@@ -18,6 +18,8 @@
 #include <linux/mutex.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/reboot.h>
 #include <linux/thermal.h>
 #include <linux/soc/qcom/qti_pmic_glink.h>
@@ -310,6 +312,7 @@ struct battery_chg_dev {
 	struct wakeup_source		*chg_wake;
 	struct delayed_work		nt_update_status_work;
 	struct class			battery_class;
+	struct proc_dir_entry		*nt_proc_dir;
 	struct pmic_glink_client	*client;
 	struct typec_role_class		*typec_class;
 	struct mutex			rw_lock;
@@ -2417,6 +2420,124 @@ NT_USB_SHOW(slowcharge_en, USB_SLOWCHARGE_ENABLE)
 NT_USB_STORE(slowcharge_en, USB_SLOWCHARGE_ENABLE, 16)
 static CLASS_ATTR_RW(slowcharge_en);
 
+/*
+ * /proc/charger: Nothing userspace (nt-services, NothingProxy, CIT) reads
+ * these. Only properties the Phone (1) firmware serves are exposed.
+ */
+enum nt_proc_fmt {
+	NT_PROC_INT,
+	NT_PROC_USB_TYPE,
+};
+
+struct nt_proc_node {
+	const char		*name;
+	enum psy_type		psy;
+	int			prop;
+	enum nt_proc_fmt	fmt;
+	bool			rw;
+	int			base;		/* write parse base, 0 = auto */
+};
+
+struct nt_proc_ctx {
+	struct battery_chg_dev		*bcdev;
+	const struct nt_proc_node	*node;
+};
+
+static const struct nt_proc_node nt_proc_nodes[] = {
+	{ "bat_soh", PSY_TYPE_BATTERY, BATT_SOH, NT_PROC_INT },
+	{ "usb_real_type", PSY_TYPE_USB, USB_REAL_TYPE, NT_PROC_USB_TYPE },
+	{ "charge_pump_enable", PSY_TYPE_USB, USB_CHARGE_PUMP_ENABLE, NT_PROC_INT },
+	{ "typec_cc_orientation", PSY_TYPE_USB, USB_CC_ORIENTATION, NT_PROC_INT },
+	{ "charge_power", PSY_TYPE_USB, USB_CHARGE_POWER, NT_PROC_INT },
+	{ "usb_charger_en", PSY_TYPE_USB, USB_CHARGE_ENABLE, NT_PROC_INT, true, 0 },
+	/* Battery health control writes this one as hex */
+	{ "slowcharge_en", PSY_TYPE_USB, USB_SLOWCHARGE_ENABLE, NT_PROC_INT, true, 16 },
+};
+
+static int nt_proc_show(struct seq_file *m, void *v)
+{
+	struct nt_proc_ctx *ctx = m->private;
+	const struct nt_proc_node *n = ctx->node;
+	struct psy_state *pst = &ctx->bcdev->psy_list[n->psy];
+	int rc = read_property_id(ctx->bcdev, pst, n->prop);
+
+	if (rc < 0)
+		return rc;
+
+	if (n->fmt == NT_PROC_USB_TYPE)
+		seq_printf(m, "%s\n", get_usb_type_name(pst->prop[n->prop]));
+	else
+		seq_printf(m, "%d\n", (int)pst->prop[n->prop]);
+	return 0;
+}
+
+static int nt_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nt_proc_show, pde_data(inode));
+}
+
+static ssize_t nt_proc_write(struct file *file, const char __user *buf,
+			     size_t count, loff_t *ppos)
+{
+	struct nt_proc_ctx *ctx = pde_data(file_inode(file));
+	const struct nt_proc_node *n = ctx->node;
+	u32 val;
+	int rc;
+
+	rc = kstrtou32_from_user(buf, count, n->base, &val);
+	if (rc)
+		return rc;
+
+	rc = write_property_id(ctx->bcdev, &ctx->bcdev->psy_list[n->psy],
+			       n->prop, val);
+	return rc < 0 ? rc : count;
+}
+
+static const struct proc_ops nt_proc_ro_ops = {
+	.proc_open	= nt_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+static const struct proc_ops nt_proc_rw_ops = {
+	.proc_open	= nt_proc_open,
+	.proc_read	= seq_read,
+	.proc_write	= nt_proc_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+static void battery_chg_add_nt_proc(struct battery_chg_dev *bcdev)
+{
+	struct nt_proc_ctx *ctx;
+	int i;
+
+	ctx = devm_kcalloc(bcdev->dev, ARRAY_SIZE(nt_proc_nodes), sizeof(*ctx),
+			   GFP_KERNEL);
+	if (!ctx)
+		return;
+
+	bcdev->nt_proc_dir = proc_mkdir("charger", NULL);
+	if (!bcdev->nt_proc_dir) {
+		dev_err(bcdev->dev, "Failed to create /proc/charger\n");
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(nt_proc_nodes); i++) {
+		const struct nt_proc_node *n = &nt_proc_nodes[i];
+
+		ctx[i].bcdev = bcdev;
+		ctx[i].node = n;
+		if (!proc_create_data(n->name, n->rw ? 0666 : 0444,
+				      bcdev->nt_proc_dir,
+				      n->rw ? &nt_proc_rw_ops : &nt_proc_ro_ops,
+				      &ctx[i]))
+			dev_err(bcdev->dev, "Failed to create /proc/charger/%s\n",
+				n->name);
+	}
+}
+
 QTI_CHARGER_RO_SHOW(usb_typec_compliant, PSY_TYPE_USB, USB_TYPEC_COMPLIANT);
 
 QTI_CHARGER_RO_SHOW(usb_num_ports, PSY_TYPE_USB, USB_NUM_PORTS);
@@ -3299,6 +3420,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 		goto error;
 	}
 
+	battery_chg_add_nt_proc(bcdev);
+
 	pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 	tcd = devm_thermal_of_cooling_device_register(dev, dev->of_node,
 			(char *)pst->psy->desc->name, bcdev, &battery_tcd_ops);
@@ -3306,6 +3429,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 		rc = PTR_ERR_OR_ZERO(tcd);
 		dev_err(dev, "Failed to register thermal cooling device rc=%d\n",
 			rc);
+		proc_remove(bcdev->nt_proc_dir);
 		class_unregister(&bcdev->battery_class);
 		goto error;
 	}
@@ -3379,6 +3503,7 @@ static void battery_chg_remove(struct platform_device *pdev)
 
 	device_init_wakeup(bcdev->dev, false);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
+	proc_remove(bcdev->nt_proc_dir);
 	class_unregister(&bcdev->battery_class);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
