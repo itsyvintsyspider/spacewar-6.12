@@ -82,6 +82,45 @@ static int thermal_pause_hp_online(unsigned int online_cpu)
 	return ret;
 }
 
+/* WALT is disabled: it cannot halt CPUs, so pause them by hotplug instead. */
+static DEFINE_MUTEX(hotplug_pause_lock);
+static cpumask_t hotplug_paused_cpus;
+
+static int thermal_hotplug_pause(const cpumask_t *cpus)
+{
+	int cpu, ret = 0;
+
+	mutex_lock(&hotplug_pause_lock);
+	for_each_cpu(cpu, cpus) {
+		if (!cpu_online(cpu))
+			continue;
+		ret = remove_cpu(cpu);
+		if (ret)
+			break;
+		cpumask_set_cpu(cpu, &hotplug_paused_cpus);
+	}
+	mutex_unlock(&hotplug_pause_lock);
+	return ret;
+}
+
+static int thermal_hotplug_resume(const cpumask_t *cpus, const cpumask_t *keep)
+{
+	int cpu, ret = 0;
+
+	mutex_lock(&hotplug_pause_lock);
+	for_each_cpu(cpu, cpus) {
+		if (!cpumask_test_cpu(cpu, &hotplug_paused_cpus) ||
+		    cpumask_test_cpu(cpu, keep))
+			continue;
+		ret = add_cpu(cpu);
+		if (ret)
+			break;
+		cpumask_clear_cpu(cpu, &hotplug_paused_cpus);
+	}
+	mutex_unlock(&hotplug_pause_lock);
+	return ret;
+}
+
 /**
  * thermal_pause_work - work function to pause a group of cpus at
  *       the specified level.
@@ -103,6 +142,8 @@ static int thermal_pause_work(struct thermal_pause_cdev *thermal_pause_cdev)
 
 	mutex_unlock(&cpus_pause_lock);
 	ret = walt_pause_cpus(&cpus_to_pause, PAUSE_THERMAL);
+	if (ret == -EAGAIN)
+		ret = thermal_hotplug_pause(&cpus_to_pause);
 	mutex_lock(&cpus_pause_lock);
 
 	if (ret == 0) {
@@ -148,8 +189,17 @@ static int thermal_resume_work(struct thermal_pause_cdev *thermal_pause_cdev)
 	cpumask_copy(&cpus_to_unpause, &thermal_pause_cdev->cpu_mask);
 	pr_debug("Unpause:%*pbl\n", cpumask_pr_args(&cpus_to_unpause));
 
+	/* CPUs another cdev still wants paused */
+	cpumask_clear(&new_paused_cpus);
+	list_for_each_entry(cdev, &thermal_pause_cdev_list, node) {
+		if (cdev->thermal_pause_level && cdev != thermal_pause_cdev)
+			cpumask_or(&new_paused_cpus, &new_paused_cpus, &cdev->cpu_mask);
+	}
+
 	mutex_unlock(&cpus_pause_lock);
 	ret = walt_resume_cpus(&cpus_to_unpause, PAUSE_THERMAL);
+	if (ret == -EAGAIN)
+		ret = thermal_hotplug_resume(&cpus_to_unpause, &new_paused_cpus);
 	mutex_lock(&cpus_pause_lock);
 
 	if (ret == 0) {
