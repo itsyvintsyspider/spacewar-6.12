@@ -685,3 +685,18 @@
 	qcom,thermal-mitigation = <6500000 5000000 4000000 3000000 2500000
 				   2000000 0>;
 };
+
+&soc {
+	/* Shell temperature zones fed by sltntc via /proc/shell-temp */
+	shell_front {
+		compatible = "nothing,simulated-ntc";
+	};
+
+	shell_frame {
+		compatible = "nothing,simulated-ntc";
+	};
+
+	shell_back {
+		compatible = "nothing,simulated-ntc";
+	};
+};
