@@ -206,9 +206,15 @@ scmi_base_implementation_list_get(const struct scmi_protocol_handle *ph,
 			break;
 
 		if (loop_num_ret > rev->num_protocols - tot_num_ret) {
-			dev_err(dev,
-				"No. Returned protocols > Total protocols.\n");
-			break;
+			/* Some firmware under-reports the count: trust the list */
+			if (tot_num_ret + loop_num_ret > U8_MAX) {
+				dev_err(dev,
+					"No. Returned protocols > Total protocols.\n");
+				break;
+			}
+			dev_warn(dev, "Protocol count %u, firmware lists %u\n",
+				 rev->num_protocols, tot_num_ret + loop_num_ret);
+			rev->num_protocols = tot_num_ret + loop_num_ret;
 		}
 
 		if (t->rx.len < (sizeof(u32) * 2)) {
@@ -392,8 +398,8 @@ static int scmi_base_protocol_init(const struct scmi_protocol_handle *ph)
 	if (ret)
 		return ret;
 
-	prot_imp = devm_kcalloc(dev, rev->num_protocols, sizeof(u8),
-				GFP_KERNEL);
+	/* Sized for the maximum: the advertised count may be too small */
+	prot_imp = devm_kcalloc(dev, U8_MAX, sizeof(u8), GFP_KERNEL);
 	if (!prot_imp)
 		return -ENOMEM;
 
