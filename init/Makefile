@@ -29,7 +29,8 @@ preempt-flag-$(CONFIG_PREEMPT_DYNAMIC)	:= PREEMPT_DYNAMIC
 preempt-flag-$(CONFIG_PREEMPT_RT)	:= PREEMPT_RT
 
 build-version = $(or $(KBUILD_BUILD_VERSION), $(build-version-auto))
-build-timestamp = $(or $(KBUILD_BUILD_TIMESTAMP), $(build-timestamp-auto))
+# Stamp the real build time; Kleaf pins KBUILD_BUILD_TIMESTAMP to the 1970 epoch
+build-timestamp = $(shell LC_ALL=C date -u)
 
 # Maximum length of UTS_VERSION is 64 chars
 filechk_uts_version = \

@@ -177,6 +177,9 @@ if test ! "$srctree" -ef .; then
 	file_localversion="${file_localversion}$(collect_files "$srctree"/localversion*)"
 fi
 
+# Kleaf writes -maybe-dirty into localversion when it is not stamping
+file_localversion="${file_localversion%-maybe-dirty}"
+
 if ${no_local}; then
 	echo "${KERNELVERSION}$(scm_version --no-dirty)"
 	exit 0
