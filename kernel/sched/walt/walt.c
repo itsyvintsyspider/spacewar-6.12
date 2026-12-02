@@ -5590,7 +5590,12 @@ bool should_boost_bus_dcvs(void)
 	bool trailblazer_boost_active = false;
 	bool sbt_boost_active = false;
 	bool oscillate_boost_active = false;
-	u64 now = walt_sched_clock();
+	u64 now;
+
+	if (unlikely(walt_disabled))
+		return false;
+
+	now = walt_sched_clock();
 
 	if (trailblazer_boost_state_ns + TRAILBLAZER_BOOST_THRESH_NS >= now)
 		trailblazer_boost_active = true;
@@ -6227,10 +6232,20 @@ static void android_vh_update_topology_flags_workfn(void *unused, void *unused2)
 	BUILD_BUG_ON(sizeof(wstruct) > (sizeof(u64) *		\
 		ARRAY_SIZE(((kstruct *)0)->android_vendor_data1)))
 
+static bool walt_param_disable;
+module_param_named(disable, walt_param_disable, bool, 0444);
+MODULE_PARM_DESC(disable, "Load without hooking the scheduler: PELT, EAS and schedutil run the CPUs");
+
 static int walt_module_init(void)
 {
 	/* compile time checks for vendor data size */
 	WALT_VENDOR_DATA_SIZE_TEST(struct walt_task_group, struct task_group);
+
+	if (walt_param_disable) {
+		/* walt_disabled stays true, so the exports other modules call return -EAGAIN */
+		pr_info("sched-walt: disabled, the scheduler runs without it\n");
+		return 0;
+	}
 
 	register_trace_android_vh_update_topology_flags_workfn(
 			android_vh_update_topology_flags_workfn, NULL);
