@@ -209,3 +209,11 @@ wsa_macro_dlkm.ko
 zsmalloc.ko
 zram.ko
 leds_aw210xx.ko
+simulated_ntc.ko
+nothing_bootloader_log.ko
+nothing_task_info.ko
+nothing_error_report.ko
+nothing_task_meminfo.ko
+nothing_value_check.ko
+nothing_task_io.ko
+nothing_performance.ko
