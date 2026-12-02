@@ -20,9 +20,10 @@ use kernel::{
     c_str,
     error::Result,
     ffi::c_int,
+    fs::file::Offset,
     fs::{File, LocalFile},
     ioctl::_IOC_SIZE,
-    miscdevice::{loff_t, IovIter, Kiocb, MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
+    miscdevice::{IovIter, Kiocb, MiscDevice, MiscDeviceOptions, MiscDeviceRegistration},
     mm::virt::{flags as vma_flags, VmaNew},
     page::{page_align, PAGE_MASK, PAGE_SIZE},
     page_size_compat::__page_align,
@@ -95,7 +96,7 @@ module! {
 }
 
 struct AshmemModule {
-    _misc: Pin<KBox<MiscDeviceRegistration<Ashmem>>>,
+    _misc: Pin<KBox<MiscDeviceRegistration<AshmemMisc>>>,
     _toggle_unpin: Pin<KBox<MiscDeviceRegistration<AshmemToggleMisc<AshmemToggleShrinker>>>>,
     _toggle_read: Pin<KBox<MiscDeviceRegistration<AshmemToggleMisc<AshmemToggleRead>>>>,
     _toggle_exec: Pin<KBox<MiscDeviceRegistration<AshmemToggleMisc<AshmemToggleExec>>>>,
@@ -115,9 +116,12 @@ impl kernel::Module for AshmemModule {
         ashmem_range::set_shrinker_enabled(true)?;
 
         let ashmem_miscdevice_registration = KBox::pin_init(
-            MiscDeviceRegistration::register(MiscDeviceOptions {
-                name: c_str!("ashmem"),
-            }),
+            MiscDeviceRegistration::register(
+                MiscDeviceOptions {
+                    name: c_str!("ashmem"),
+                },
+                AshmemMisc,
+            ),
             GFP_KERNEL,
         )?;
         let ashmem_miscdevice_ptr = ashmem_miscdevice_registration.as_raw();
@@ -151,11 +155,13 @@ struct AshmemInner {
     area: Area,
 }
 
-#[vtable]
-impl MiscDevice for Ashmem {
-    type Ptr = Pin<KBox<Self>>;
+struct AshmemMisc;
 
-    fn open(_: &File, _: &MiscDeviceRegistration<Ashmem>) -> Result<Pin<KBox<Self>>> {
+#[vtable]
+impl MiscDevice for AshmemMisc {
+    type File = Pin<KBox<Ashmem>>;
+
+    fn open(_: &File, _: &MiscDeviceRegistration<Self>) -> Result<Self::File> {
         KBox::try_pin_init(
             try_pin_init! {
                 Ashmem {
@@ -217,7 +223,7 @@ impl MiscDevice for Ashmem {
         Ok(())
     }
 
-    fn llseek(me: Pin<&Ashmem>, file: &LocalFile, offset: loff_t, whence: c_int) -> Result<loff_t> {
+    fn llseek(me: Pin<&Ashmem>, file: &LocalFile, offset: Offset, whence: c_int) -> Result<Offset> {
         let asma_file = {
             let asma = me.inner.lock();
             if asma.size == 0 {
@@ -238,7 +244,7 @@ impl MiscDevice for Ashmem {
         Ok(ret)
     }
 
-    fn read_iter(mut kiocb: Kiocb<'_, Self::Ptr>, iov: &mut IovIter) -> Result<usize> {
+    fn read_iter(mut kiocb: Kiocb<'_, Self::File>, iov: &mut IovIter) -> Result<usize> {
         let me = kiocb.private_data();
         let asma_file = {
             let asma = me.inner.lock();
@@ -272,6 +278,8 @@ impl MiscDevice for Ashmem {
             bindings::ASHMEM_GET_PROT_MASK => me.get_prot_mask(),
             bindings::ASHMEM_GET_FILE_ID => me.get_file_id(UserSlice::new(arg, size).writer()),
             ASHMEM_PIN | ASHMEM_UNPIN | ASHMEM_GET_PIN_STATUS => {
+                // ASHMEM_GET_PIN_STATUS is _IO(), so _IOC_SIZE(cmd) is 0.
+                let size = core::mem::size_of::<bindings::ashmem_pin>();
                 me.pin_unpin(cmd, UserSlice::new(arg, size).reader())
             }
             bindings::ASHMEM_PURGE_ALL_CACHES => me.purge_all_caches(),
@@ -697,7 +705,7 @@ unsafe fn get_ashmem_area<'a>(file: *mut bindings::file) -> Result<&'a Ashmem, E
     let private = unsafe { (*file).private_data };
     // SAFETY: Since this is an ashmem file, we know the type of the struct and can reference it
     // safely.
-    let ashmem = unsafe { <<Ashmem as MiscDevice>::Ptr as ForeignOwnable>::borrow(private) };
+    let ashmem = unsafe { <<AshmemMisc as MiscDevice>::File as ForeignOwnable>::borrow(private) };
     Ok(ashmem.get_ref())
 }
 
